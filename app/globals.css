@@ -1,26 +1,92 @@
+@import url("https://fonts.googleapis.com/css2?family=Caprasimo&family=Shrikhand&family=Space+Mono:ital,wght@0,400;0,700;1,400&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap");
 @import "tailwindcss";
 
 :root {
-  --background: #ffffff;
-  --foreground: #171717;
-}
-
-@theme inline {
-  --color-background: var(--background);
-  --color-foreground: var(--foreground);
-  --font-sans: var(--font-geist-sans);
-  --font-mono: var(--font-geist-mono);
-}
-
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
-  }
+  --color-canvas: #FFF4F4;
+  --color-wave: #FED7D5;
+  --color-pill: #FFB8B4;
+  --color-pill-hover: #FCA7A3;
+  --color-pill-active: #F69692;
+  --color-brown-brand: #753B2A;
+  --color-brown-dark: #3D2722;
+  --color-brown-muted: #8B5E52;
+  --color-icon-bg: #FFF0EF;
+  --color-icon-border: #F6AEA8;
+  --color-icon-text: #D86860;
+  
+  --font-display: 'Caprasimo', 'Shrikhand', 'Georgia', serif;
+  --font-tagline: 'Space Mono', monospace;
+  --font-sans: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
 }
 
 body {
-  background: var(--background);
-  color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
+  background-color: var(--color-canvas);
+  color: var(--color-brown-brand);
+  font-family: var(--font-sans);
+  overflow-x: hidden;
+  margin: 0;
+  padding: 0;
+  min-height: 100vh;
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+.font-tagline {
+  font-family: var(--font-tagline);
+}
+
+/* Custom interactive pill buttons matching reference specifications */
+.learnity-pill-btn {
+  background-color: var(--color-pill);
+  color: var(--color-brown-brand);
+  font-family: var(--font-display);
+  border-radius: 9999px;
+  transition: all 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  text-decoration: none;
+  border: none;
+  cursor: pointer;
+  user-select: none;
+}
+
+.learnity-pill-btn:hover {
+  background-color: var(--color-pill-hover);
+  transform: translateY(-1px);
+  box-shadow: 0 4px 12px rgba(117, 59, 42, 0.08);
+}
+
+.learnity-pill-btn:active {
+  background-color: var(--color-pill-active);
+  transform: translateY(1px);
+}
+
+.learnity-pill-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+  transform: none;
+  box-shadow: none;
+}
+
+/* Auth card surface */
+.learnity-card {
+  background-color: #FFFFFF;
+  border-radius: 36px;
+  box-shadow: 0 10px 40px rgba(117, 59, 42, 0.06);
+}
+
+/* Pill input wrapper */
+.learnity-input-wrapper {
+  border: 1.5px solid var(--color-brown-dark);
+  border-radius: 9999px;
+  background-color: #FFFFFF;
+  transition: border-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.learnity-input-wrapper:focus-within {
+  border-color: var(--color-brown-brand);
+  box-shadow: 0 0 0 3px rgba(255, 184, 180, 0.45);
 }
