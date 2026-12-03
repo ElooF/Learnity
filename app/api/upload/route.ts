@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { writeFile, mkdir } from "fs/promises";
 import path from "path";
-import { getDb } from "@/lib/database";
+import { getDb, isRemoteDatabase } from "@/lib/database";
 import { generateId } from "@/lib/auth";
 import { getSession } from "@/lib/session";
 import { getCourseByCode, canAccessCourse } from "@/lib/access";
@@ -49,9 +49,8 @@ export async function POST(request: Request) {
     const cleanName = file.name.replace(/[^a-zA-Z0-9._-]/g, "_");
     const uniqueFileName = `${Date.now()}_${cleanName}`;
 
-    // Persist on local disk only in non-Vercel local environments; always persist BLOB in DB for Vercel compatibility
-    const isRemoteOrVercel = Boolean(process.env.VERCEL === "1" || process.env.TURSO_DATABASE_URL || process.env.LIBSQL_URL);
-    if (!isRemoteOrVercel) {
+    // Skip local filesystem writes on Vercel/remote databases; binary data persists in materials.file_data
+    if (!isRemoteDatabase()) {
       const uploadDir = path.join(process.cwd(), "data", "uploads");
       await mkdir(uploadDir, { recursive: true });
       await writeFile(path.join(uploadDir, uniqueFileName), buffer);
@@ -72,7 +71,7 @@ export async function POST(request: Request) {
     await db.run(
       `INSERT INTO materials (id, course_id, uploaded_by, original_name, stored_path, mime_type, file_size, title, file_data, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [fileId, courseId, session.id, file.name, uniqueFileName, mimeType, file.size, storedTitle, new Uint8Array(buffer), now]
+      [fileId, courseId, session.id, file.name, uniqueFileName, mimeType, file.size, storedTitle, buffer, now]
     );
 
     return NextResponse.json({

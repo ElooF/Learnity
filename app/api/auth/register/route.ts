@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { getDb } from "@/lib/database";
+import { getDb, DatabaseConfigError } from "@/lib/database";
 import { hashPassword, generateId } from "@/lib/auth";
 import { setSessionCookie } from "@/lib/session";
 
@@ -85,10 +85,26 @@ export async function POST(request: Request) {
 
     setSessionCookie(response, user);
     return response;
-  } catch (err) {
+  } catch (err: unknown) {
     console.error("Register error:", err);
+
+    if (err instanceof DatabaseConfigError) {
+      return NextResponse.json(
+        { success: false, error: err.message },
+        { status: 503 }
+      );
+    }
+
+    const pgCode = (err as { code?: string } | null)?.code;
+    if (pgCode === "23505" || pgCode === "SQLITE_CONSTRAINT") {
+      return NextResponse.json(
+        { success: false, error: "An account with this email already exists." },
+        { status: 409 }
+      );
+    }
+
     return NextResponse.json(
-      { success: false, error: "Internal server error during registration." },
+      { success: false, error: "Unable to complete registration. Please check your database connection and try again." },
       { status: 500 }
     );
   }

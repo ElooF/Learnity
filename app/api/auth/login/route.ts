@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { getDb } from "@/lib/database";
+import { getDb, DatabaseConfigError } from "@/lib/database";
 import { verifyPassword } from "@/lib/auth";
 import { setSessionCookie } from "@/lib/session";
 
@@ -82,10 +82,18 @@ export async function POST(request: Request) {
 
     setSessionCookie(response, user);
     return response;
-  } catch (err) {
+  } catch (err: unknown) {
     console.error("Login error:", err);
+
+    if (err instanceof DatabaseConfigError) {
+      return NextResponse.json(
+        { success: false, error: err.message },
+        { status: 503 }
+      );
+    }
+
     return NextResponse.json(
-      { success: false, error: "Internal server error during login." },
+      { success: false, error: "Unable to sign in. Please check your database connection and try again." },
       { status: 500 }
     );
   }

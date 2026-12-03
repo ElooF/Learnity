@@ -4,7 +4,7 @@ const nextConfig: NextConfig = {
   experimental: {
     agentFeedback: true,
   },
-  serverExternalPackages: ["@libsql/client", "libsql"],
+  serverExternalPackages: ["pg", "@libsql/client", "libsql"],
   cacheComponents: true,
   partialPrefetching: true,
   turbopack: {
