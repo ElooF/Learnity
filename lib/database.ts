@@ -211,8 +211,9 @@ function getCreateTablesSql(dialect: "postgres" | "sqlite"): string[] {
 async function initPgSchema(pool: Pool) {
   const client = await pool.connect();
   try {
-    // Advisory lock prevents concurrent serverless cold starts from racing on CREATE TABLE IF NOT EXISTS
-    await client.query("SELECT pg_advisory_lock(84729101)");
+    // Transaction-scoped advisory lock works safely across direct connections and PgBouncer/Supabase transaction poolers
+    await client.query("BEGIN");
+    await client.query("SELECT pg_advisory_xact_lock(84729101)");
     for (const stmt of getCreateTablesSql("postgres")) {
       await client.query(stmt);
     }
@@ -221,8 +222,11 @@ async function initPgSchema(pool: Pool) {
     await client.query("ALTER TABLE courses ADD COLUMN IF NOT EXISTS banner_color TEXT DEFAULT ''");
     await client.query("ALTER TABLE assignments ADD COLUMN IF NOT EXISTS due_at TEXT");
     await client.query("ALTER TABLE materials ADD COLUMN IF NOT EXISTS file_data BYTEA");
+    await client.query("COMMIT");
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw err;
   } finally {
-    await client.query("SELECT pg_advisory_unlock(84729101)").catch(() => {});
     client.release();
   }
 }
@@ -231,14 +235,35 @@ async function getPgPool(connectionString: string): Promise<Pool> {
   if (!globalThis.__learnity_pg_pool) {
     const { Pool: PgPool } = await import("pg");
     const isLocal = /localhost|127\.0\.0\.1/i.test(connectionString);
+    let sanitizedUrl = connectionString;
+    let sslOption: PoolConfig["ssl"] = isLocal
+      ? false
+      : { rejectUnauthorized: false };
+
+    try {
+      const parsed = new URL(connectionString);
+      const sslMode = parsed.searchParams.get("sslmode")?.toLowerCase();
+      if (isLocal || sslMode === "disable") {
+        sslOption = false;
+      } else if (sslMode === "verify-full") {
+        sslOption = undefined;
+      } else if (sslMode) {
+        // Strip sslmode=require/prefer/verify-ca so pg-connection-string does not override rejectUnauthorized: false
+        parsed.searchParams.delete("sslmode");
+        sanitizedUrl = parsed.toString();
+      }
+    } catch {
+      if (connectionString.includes("sslmode=disable")) {
+        sslOption = false;
+      }
+    }
+
     const config: PoolConfig = {
-      connectionString,
+      connectionString: sanitizedUrl,
       max: 5,
       idleTimeoutMillis: 30000,
       connectionTimeoutMillis: 10000,
-      ssl: isLocal || connectionString.includes("sslmode=disable")
-        ? false
-        : { rejectUnauthorized: false },
+      ...(sslOption !== undefined ? { ssl: sslOption } : {}),
     };
     const pool = new PgPool(config);
     pool.on("error", (err) => {
