@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { getDb } from "@/lib/database";
+import { getDb, DbClient } from "@/lib/database";
 import { generateId } from "@/lib/auth";
 import { getSession } from "@/lib/session";
 import { getCourseByCode, canAccessCourse, canAccessThread } from "@/lib/access";
@@ -65,42 +65,43 @@ interface MessageRow {
   posted_date: string;
 }
 
-function hydrateAnnouncements(db: ReturnType<typeof getDb>, rows: AnnouncementRow[]) {
-  const fileStmt = db.prepare(
-    "SELECT id, file_name, file_url, file_size, file_type FROM announcement_files WHERE announcement_id = ?"
+async function hydrateAnnouncements(db: DbClient, rows: AnnouncementRow[]) {
+  return Promise.all(
+    rows.map(async (a) => {
+      const allAttachments = await db.all<AnnouncementFileRow>(
+        "SELECT id, file_name, file_url, file_size, file_type FROM announcement_files WHERE announcement_id = ?",
+        [a.id]
+      );
+      const files = allAttachments
+        .filter((f) => f.file_type !== "link")
+        .map((f) => ({
+          id: f.id,
+          name: f.file_name,
+          url: f.file_url,
+          size: f.file_size,
+          type: f.file_type,
+        }));
+      const links = allAttachments
+        .filter((f) => f.file_type === "link")
+        .map((f) => f.file_url);
+
+      return {
+        id: a.id,
+        classCode: a.class_code,
+        author: a.author_name,
+        authorId: a.author_id,
+        authorAvatar: a.author_avatar || "",
+        sender: a.author_name,
+        authorRole: a.author_role,
+        avatarLabel: a.author_name ? a.author_name.charAt(0).toUpperCase() : "B",
+        content: a.content,
+        postedDate: a.posted_date,
+        createdAt: a.created_at,
+        files,
+        links,
+      };
+    })
   );
-
-  return rows.map((a) => {
-    const allAttachments = fileStmt.all(a.id) as AnnouncementFileRow[];
-    const files = allAttachments
-      .filter((f) => f.file_type !== "link")
-      .map((f) => ({
-        id: f.id,
-        name: f.file_name,
-        url: f.file_url,
-        size: f.file_size,
-        type: f.file_type,
-      }));
-    const links = allAttachments
-      .filter((f) => f.file_type === "link")
-      .map((f) => f.file_url);
-
-    return {
-      id: a.id,
-      classCode: a.class_code,
-      author: a.author_name,
-      authorId: a.author_id,
-      authorAvatar: a.author_avatar || "",
-      sender: a.author_name,
-      authorRole: a.author_role,
-      avatarLabel: a.author_name ? a.author_name.charAt(0).toUpperCase() : "B",
-      content: a.content,
-      postedDate: a.posted_date,
-      createdAt: a.created_at,
-      files,
-      links,
-    };
-  });
 }
 
 function formatChatMessages(rows: MessageRow[], viewerId?: string, viewerRole?: string): MessageItem[] {
@@ -133,52 +134,50 @@ export async function GET(request: Request) {
   const classCode = searchParams.get("classCode")?.trim().toUpperCase();
   const threadId = searchParams.get("threadId");
   const type = searchParams.get("type") || "chat";
-  const db = getDb();
+  const db = await getDb();
 
   if (type === "announcement") {
     if (!classCode) {
       return NextResponse.json({ success: false, error: "classCode is required for announcements." }, { status: 400 });
     }
 
-    const course = getCourseByCode(classCode);
+    const course = await getCourseByCode(classCode);
     if (!course) {
       return NextResponse.json({ success: true, messages: [] });
     }
-    if (!canAccessCourse(session.id, course.id)) {
+    if (!(await canAccessCourse(session.id, course.id))) {
       return NextResponse.json({ success: false, error: "Access denied to this class." }, { status: 403 });
     }
 
-    const rows = db
-      .prepare(
-        `SELECT a.*, u.avatar_url AS author_avatar
-         FROM announcements a
-         LEFT JOIN users u ON u.id = a.author_id
-         WHERE a.course_id = ?
-         ORDER BY a.created_at DESC`
-      )
-      .all(course.id) as AnnouncementRow[];
+    const rows = await db.all<AnnouncementRow>(
+      `SELECT a.*, u.avatar_url AS author_avatar
+       FROM announcements a
+       LEFT JOIN users u ON u.id = a.author_id
+       WHERE a.course_id = ?
+       ORDER BY a.created_at DESC`,
+      [course.id]
+    );
 
-    return NextResponse.json({ success: true, messages: hydrateAnnouncements(db, rows) });
+    return NextResponse.json({ success: true, messages: await hydrateAnnouncements(db, rows) });
   }
 
   if (!threadId) {
     return NextResponse.json({ success: false, error: "threadId is required for chat messages." }, { status: 400 });
   }
 
-  const access = canAccessThread(session.id, threadId);
+  const access = await canAccessThread(session.id, threadId);
   if (!access.allowed) {
     return NextResponse.json({ success: false, error: "Access denied to this conversation." }, { status: 403 });
   }
 
-  const rows = db
-    .prepare(
-      `SELECT m.*, u.avatar_url AS sender_avatar
-       FROM messages m
-       LEFT JOIN users u ON u.id = m.sender_id
-       WHERE m.thread_id = ?
-       ORDER BY m.created_at ASC`
-    )
-    .all(threadId) as MessageRow[];
+  const rows = await db.all<MessageRow>(
+    `SELECT m.*, u.avatar_url AS sender_avatar
+     FROM messages m
+     LEFT JOIN users u ON u.id = m.sender_id
+     WHERE m.thread_id = ?
+     ORDER BY m.created_at ASC`,
+    [threadId]
+  );
 
   return NextResponse.json({
     success: true,
@@ -203,58 +202,60 @@ export async function POST(request: Request) {
     const now = new Date();
     const nowIso = now.toISOString();
     const formattedDate = now.toLocaleDateString("en-US", { month: "short", day: "numeric" });
-    const db = getDb();
+    const db = await getDb();
 
     if (type === "announcement") {
       const code = (classCode || "").trim().toUpperCase();
       if (!code) {
         return NextResponse.json({ success: false, error: "classCode is required." }, { status: 400 });
       }
-      const course = getCourseByCode(code);
+      const course = await getCourseByCode(code);
       if (!course) {
         return NextResponse.json({ success: false, error: "Class not found." }, { status: 404 });
       }
-      if (!canAccessCourse(session.id, course.id)) {
+      if (!(await canAccessCourse(session.id, course.id))) {
         return NextResponse.json({ success: false, error: "You must belong to this class to post." }, { status: 403 });
       }
 
       const annId = generateId("ann");
-      db.prepare(
+      await db.run(
         `INSERT INTO announcements (id, course_id, class_code, author_id, author_name, author_role, content, posted_date, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      ).run(annId, course.id, course.class_code, session.id, session.name, session.role, content.trim(), formattedDate, nowIso);
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [annId, course.id, course.class_code, session.id, session.name, session.role, content.trim(), formattedDate, nowIso]
+      );
 
-      if ((Array.isArray(files) && files.length > 0) || (Array.isArray(links) && links.length > 0)) {
-        const insertFile = db.prepare(
-          "INSERT INTO announcement_files (id, announcement_id, file_name, file_url, file_size, file_type) VALUES (?, ?, ?, ?, ?, ?)"
-        );
-        const linkMaterial = db.prepare("UPDATE materials SET course_id = ? WHERE id = ? AND course_id IS NULL");
-        if (Array.isArray(files)) {
-          for (const f of files) {
-            const fId = f.id || generateId("af");
-            insertFile.run(fId, annId, f.name || "Attachment", f.url || "", Number(f.size) || 0, f.type || "");
-            if (f.id) linkMaterial.run(course.id, f.id);
+      if (Array.isArray(files)) {
+        for (const f of files) {
+          const fId = f.id || generateId("af");
+          await db.run(
+            "INSERT INTO announcement_files (id, announcement_id, file_name, file_url, file_size, file_type) VALUES (?, ?, ?, ?, ?, ?)",
+            [fId, annId, f.name || "Attachment", f.url || "", Number(f.size) || 0, f.type || ""]
+          );
+          if (f.id) {
+            await db.run("UPDATE materials SET course_id = ? WHERE id = ? AND course_id IS NULL", [course.id, f.id]);
           }
         }
-        if (Array.isArray(links)) {
-          for (const l of links) {
-            if (typeof l === "string" && l.trim()) {
-              insertFile.run(generateId("al"), annId, l.trim(), l.trim(), 0, "link");
-            }
+      }
+      if (Array.isArray(links)) {
+        for (const l of links) {
+          if (typeof l === "string" && l.trim()) {
+            await db.run(
+              "INSERT INTO announcement_files (id, announcement_id, file_name, file_url, file_size, file_type) VALUES (?, ?, ?, ?, ?, ?)",
+              [generateId("al"), annId, l.trim(), l.trim(), 0, "link"]
+            );
           }
         }
       }
 
-      const rows = db
-        .prepare(
-          `SELECT a.*, u.avatar_url AS author_avatar
-           FROM announcements a
-           LEFT JOIN users u ON u.id = a.author_id
-           WHERE a.course_id = ?
-           ORDER BY a.created_at DESC`
-        )
-        .all(course.id) as AnnouncementRow[];
-      const hydrated = hydrateAnnouncements(db, rows);
+      const rows = await db.all<AnnouncementRow>(
+        `SELECT a.*, u.avatar_url AS author_avatar
+         FROM announcements a
+         LEFT JOIN users u ON u.id = a.author_id
+         WHERE a.course_id = ?
+         ORDER BY a.created_at DESC`,
+        [course.id]
+      );
+      const hydrated = await hydrateAnnouncements(db, rows);
 
       return NextResponse.json({
         success: true,
@@ -264,7 +265,7 @@ export async function POST(request: Request) {
     }
 
     const tId = threadId || `${(classCode || "").trim().toUpperCase()}-gc`;
-    const access = canAccessThread(session.id, tId);
+    const access = await canAccessThread(session.id, tId);
     if (!access.allowed) {
       return NextResponse.json({ success: false, error: "Access denied to this conversation." }, { status: 403 });
     }
@@ -272,20 +273,20 @@ export async function POST(request: Request) {
     const code = access.classCode;
     const msgId = generateId("msg");
 
-    db.prepare(
+    await db.run(
       `INSERT INTO messages (id, thread_id, class_code, sender_id, sender_name, sender_role, content, is_edited, edited_at, created_at, posted_date)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?)`
-    ).run(msgId, tId, code, session.id, session.name, session.role, content.trim(), nowIso, formattedDate);
+       VALUES (?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?)`,
+      [msgId, tId, code, session.id, session.name, session.role, content.trim(), nowIso, formattedDate]
+    );
 
-    const rows = db
-      .prepare(
-        `SELECT m.*, u.avatar_url AS sender_avatar
-         FROM messages m
-         LEFT JOIN users u ON u.id = m.sender_id
-         WHERE m.thread_id = ?
-         ORDER BY m.created_at ASC`
-      )
-      .all(tId) as MessageRow[];
+    const rows = await db.all<MessageRow>(
+      `SELECT m.*, u.avatar_url AS sender_avatar
+       FROM messages m
+       LEFT JOIN users u ON u.id = m.sender_id
+       WHERE m.thread_id = ?
+       ORDER BY m.created_at ASC`,
+      [tId]
+    );
     const formatted = formatChatMessages(rows, session.id, session.role);
 
     return NextResponse.json({
@@ -312,24 +313,24 @@ export async function PATCH(request: Request) {
       return NextResponse.json({ success: false, error: "Message ID and non-empty content are required." }, { status: 400 });
     }
 
-    const db = getDb();
+    const db = await getDb();
     const now = new Date().toISOString();
-    const result = db
-      .prepare("UPDATE messages SET content = ?, is_edited = 1, edited_at = ? WHERE id = ? AND sender_id = ?")
-      .run(content.trim(), now, id, session.id);
+    const result = await db.run(
+      "UPDATE messages SET content = ?, is_edited = 1, edited_at = ? WHERE id = ? AND sender_id = ?",
+      [content.trim(), now, id, session.id]
+    );
 
     if (result.changes === 0) {
       return NextResponse.json({ success: false, error: "Message not found or you cannot edit it." }, { status: 404 });
     }
 
-    const updated = db
-      .prepare(
-        `SELECT m.*, u.avatar_url AS sender_avatar
-         FROM messages m
-         LEFT JOIN users u ON u.id = m.sender_id
-         WHERE m.id = ?`
-      )
-      .get(id) as MessageRow;
+    const updated = (await db.get<MessageRow>(
+      `SELECT m.*, u.avatar_url AS sender_avatar
+       FROM messages m
+       LEFT JOIN users u ON u.id = m.sender_id
+       WHERE m.id = ?`,
+      [id]
+    ))!;
     return NextResponse.json({
       success: true,
       message: formatChatMessages([updated], session.id, session.role)[0],
@@ -354,18 +355,16 @@ export async function DELETE(request: Request) {
       return NextResponse.json({ success: false, error: "Message ID is required." }, { status: 400 });
     }
 
-    const db = getDb();
+    const db = await getDb();
 
     if (type === "announcement") {
-      // Allow either the post author OR the teacher who owns the course to delete any post
-      const ann = db
-        .prepare(
-          `SELECT a.id, a.author_id, c.teacher_id
-           FROM announcements a
-           JOIN courses c ON c.id = a.course_id
-           WHERE a.id = ?`
-        )
-        .get(id) as { id: string; author_id: string; teacher_id: string } | undefined;
+      const ann = await db.get<{ id: string; author_id: string; teacher_id: string }>(
+        `SELECT a.id, a.author_id, c.teacher_id
+         FROM announcements a
+         JOIN courses c ON c.id = a.course_id
+         WHERE a.id = ?`,
+        [id]
+      );
 
       if (!ann) {
         return NextResponse.json({ success: false, error: "Post not found." }, { status: 404 });
@@ -374,14 +373,14 @@ export async function DELETE(request: Request) {
         return NextResponse.json({ success: false, error: "Access denied." }, { status: 403 });
       }
 
-      db.prepare("DELETE FROM announcements WHERE id = ?").run(id);
+      await db.run("DELETE FROM announcements WHERE id = ?", [id]);
       return NextResponse.json({ success: true, message: "Post deleted." });
     }
 
     const result =
       session.role === "Teacher"
-        ? db.prepare("DELETE FROM messages WHERE id = ?").run(id)
-        : db.prepare("DELETE FROM messages WHERE id = ? AND sender_id = ?").run(id, session.id);
+        ? await db.run("DELETE FROM messages WHERE id = ?", [id])
+        : await db.run("DELETE FROM messages WHERE id = ? AND sender_id = ?", [id, session.id]);
 
     if (result.changes === 0) {
       return NextResponse.json({ success: false, error: "Message not found or access denied." }, { status: 404 });

@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { getDb } from "@/lib/database";
+import { getDb, DbClient } from "@/lib/database";
 import { generateId } from "@/lib/auth";
 import { getSession } from "@/lib/session";
 import { getCourseByCode, canAccessCourse } from "@/lib/access";
@@ -69,32 +69,33 @@ export function isPastDeadline(dueAt: string | null, dueDate: string | null, due
   return false;
 }
 
-function hydrateAssignment(
-  db: ReturnType<typeof getDb>,
+async function hydrateAssignment(
+  db: DbClient,
   row: AssignmentRow,
   userId?: string,
   userRole?: string
-): AssignmentItem {
+): Promise<AssignmentItem> {
   const closed = isPastDeadline(row.due_at, row.due_date, row.due_time);
 
   if (userRole === "Teacher") {
-    const enrolled = db
-      .prepare(
+    const [enrolled, allSubs, allGrades] = await Promise.all([
+      db.all<EnrolledStudentRow>(
         `SELECT u.id, u.full_name, u.email, u.avatar_url
          FROM enrollments e
          JOIN users u ON u.id = e.student_id
          WHERE e.course_id = ?
-         ORDER BY u.full_name ASC`
-      )
-      .all(row.course_id) as EnrolledStudentRow[];
-
-    const allSubs = db
-      .prepare("SELECT id, student_id, name, type, url, submitted_at FROM submissions WHERE assignment_id = ?")
-      .all(row.id) as SubmissionRow[];
-
-    const allGrades = db
-      .prepare("SELECT student_id, score, feedback, graded_at FROM assignment_grades WHERE assignment_id = ?")
-      .all(row.id) as GradeRow[];
+         ORDER BY u.full_name ASC`,
+        [row.course_id]
+      ),
+      db.all<SubmissionRow>(
+        "SELECT id, student_id, name, type, url, submitted_at FROM submissions WHERE assignment_id = ?",
+        [row.id]
+      ),
+      db.all<GradeRow>(
+        "SELECT student_id, score, feedback, graded_at FROM assignment_grades WHERE assignment_id = ?",
+        [row.id]
+      ),
+    ]);
 
     const studentSubmissions: StudentSubmissionSummary[] = enrolled.map((s) => {
       const files = allSubs
@@ -136,9 +137,16 @@ function hydrateAssignment(
     };
   }
 
-  const subs = db
-    .prepare("SELECT id, student_id, name, type, url, submitted_at FROM submissions WHERE assignment_id = ? AND student_id = ?")
-    .all(row.id, userId || "") as SubmissionRow[];
+  const [subs, gradeRow] = await Promise.all([
+    db.all<SubmissionRow>(
+      "SELECT id, student_id, name, type, url, submitted_at FROM submissions WHERE assignment_id = ? AND student_id = ?",
+      [row.id, userId || ""]
+    ),
+    db.get<Omit<GradeRow, "student_id">>(
+      "SELECT score, feedback, graded_at FROM assignment_grades WHERE assignment_id = ? AND student_id = ?",
+      [row.id, userId || ""]
+    ),
+  ]);
 
   const submittedFiles: SubmittedFile[] = subs.map((s) => ({
     id: s.id,
@@ -147,10 +155,6 @@ function hydrateAssignment(
     url: s.url,
     submittedAt: s.submitted_at,
   }));
-
-  const gradeRow = db
-    .prepare("SELECT score, feedback, graded_at FROM assignment_grades WHERE assignment_id = ? AND student_id = ?")
-    .get(row.id, userId || "") as Omit<GradeRow, "student_id"> | undefined;
 
   let status: AssignmentItem["status"] = "Assigned";
   if (submittedFiles.length > 0) {
@@ -187,19 +191,19 @@ export async function GET(request: Request) {
   const { searchParams } = new URL(request.url);
   const codesParam = searchParams.get("classCodes");
   const assignmentId = searchParams.get("id");
-  const db = getDb();
+  const db = await getDb();
 
   if (assignmentId) {
-    const row = db.prepare("SELECT * FROM assignments WHERE id = ?").get(assignmentId) as AssignmentRow | undefined;
+    const row = await db.get<AssignmentRow>("SELECT * FROM assignments WHERE id = ?", [assignmentId]);
     if (!row) {
       return NextResponse.json({ success: false, error: "Assignment not found." }, { status: 404 });
     }
-    if (!canAccessCourse(session.id, row.course_id)) {
+    if (!(await canAccessCourse(session.id, row.course_id))) {
       return NextResponse.json({ success: false, error: "Access denied." }, { status: 403 });
     }
     return NextResponse.json({
       success: true,
-      assignment: hydrateAssignment(db, row, session.id, session.role),
+      assignment: await hydrateAssignment(db, row, session.id, session.role),
     });
   }
 
@@ -216,42 +220,38 @@ export async function GET(request: Request) {
 
     const placeholders = codes.map(() => "?").join(",");
     if (session.role === "Teacher") {
-      rows = db
-        .prepare(
-          `SELECT * FROM assignments WHERE class_code IN (${placeholders}) AND teacher_id = ? ORDER BY created_at DESC`
-        )
-        .all(...codes, session.id) as AssignmentRow[];
+      rows = await db.all<AssignmentRow>(
+        `SELECT * FROM assignments WHERE class_code IN (${placeholders}) AND teacher_id = ? ORDER BY created_at DESC`,
+        [...codes, session.id]
+      );
     } else {
-      rows = db
-        .prepare(
-          `SELECT a.* FROM assignments a
-           JOIN enrollments e ON e.course_id = a.course_id
-           WHERE a.class_code IN (${placeholders}) AND e.student_id = ?
-           ORDER BY a.created_at DESC`
-        )
-        .all(...codes, session.id) as AssignmentRow[];
+      rows = await db.all<AssignmentRow>(
+        `SELECT a.* FROM assignments a
+         JOIN enrollments e ON e.course_id = a.course_id
+         WHERE a.class_code IN (${placeholders}) AND e.student_id = ?
+         ORDER BY a.created_at DESC`,
+        [...codes, session.id]
+      );
     }
   } else {
     if (session.role === "Teacher") {
-      rows = db
-        .prepare("SELECT * FROM assignments WHERE teacher_id = ? ORDER BY created_at DESC")
-        .all(session.id) as AssignmentRow[];
+      rows = await db.all<AssignmentRow>(
+        "SELECT * FROM assignments WHERE teacher_id = ? ORDER BY created_at DESC",
+        [session.id]
+      );
     } else {
-      rows = db
-        .prepare(
-          `SELECT a.* FROM assignments a
-           JOIN enrollments e ON e.course_id = a.course_id
-           WHERE e.student_id = ?
-           ORDER BY a.created_at DESC`
-        )
-        .all(session.id) as AssignmentRow[];
+      rows = await db.all<AssignmentRow>(
+        `SELECT a.* FROM assignments a
+         JOIN enrollments e ON e.course_id = a.course_id
+         WHERE e.student_id = ?
+         ORDER BY a.created_at DESC`,
+        [session.id]
+      );
     }
   }
 
-  return NextResponse.json({
-    success: true,
-    assignments: rows.map((r) => hydrateAssignment(db, r, session.id, session.role)),
-  });
+  const hydrated = await Promise.all(rows.map((r) => hydrateAssignment(db, r, session.id, session.role)));
+  return NextResponse.json({ success: true, assignments: hydrated });
 }
 
 export async function POST(request: Request) {
@@ -263,17 +263,14 @@ export async function POST(request: Request) {
 
     const body = await request.json();
     const { assignmentId, classCode, title, description, points, dueDate, dueTime, dueAt, type, name, url } = body;
-    const db = getDb();
+    const db = await getDb();
 
-    // Student work submission
     if (assignmentId && (type === "link" || type === "file")) {
-      const assignment = db.prepare("SELECT * FROM assignments WHERE id = ?").get(assignmentId) as
-        | AssignmentRow
-        | undefined;
+      const assignment = await db.get<AssignmentRow>("SELECT * FROM assignments WHERE id = ?", [assignmentId]);
       if (!assignment) {
         return NextResponse.json({ success: false, error: "Assignment not found." }, { status: 404 });
       }
-      if (!canAccessCourse(session.id, assignment.course_id)) {
+      if (!(await canAccessCourse(session.id, assignment.course_id))) {
         return NextResponse.json({ success: false, error: "Access denied." }, { status: 403 });
       }
       if (isPastDeadline(assignment.due_at, assignment.due_date, assignment.due_time)) {
@@ -285,10 +282,11 @@ export async function POST(request: Request) {
 
       const subId = generateId("sub");
       const now = new Date().toISOString();
-      db.prepare(
+      await db.run(
         `INSERT INTO submissions (id, assignment_id, student_id, name, type, url, submitted_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`
-      ).run(subId, assignment.id, session.id, name || "Submission", type, url || "", now);
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        [subId, assignment.id, session.id, name || "Submission", type, url || "", now]
+      );
 
       const subFile: SubmittedFile = {
         id: subId,
@@ -301,17 +299,16 @@ export async function POST(request: Request) {
       return NextResponse.json({
         success: true,
         file: subFile,
-        assignment: hydrateAssignment(db, assignment, session.id, session.role),
+        assignment: await hydrateAssignment(db, assignment, session.id, session.role),
       });
     }
 
-    // Teacher creates activity
     if (session.role !== "Teacher") {
       return NextResponse.json({ success: false, error: "Only teachers can create activities." }, { status: 403 });
     }
 
     const code = (classCode || "").trim().toUpperCase();
-    const course = getCourseByCode(code);
+    const course = await getCourseByCode(code);
     if (!course) {
       return NextResponse.json({ success: false, error: "Class not found." }, { status: 404 });
     }
@@ -321,29 +318,30 @@ export async function POST(request: Request) {
 
     const now = new Date().toISOString();
     const actId = generateId("act");
-    db.prepare(
+    await db.run(
       `INSERT INTO assignments (id, course_id, class_code, teacher_id, title, description, points, due_date, due_time, due_at, posted_date, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(
-      actId,
-      course.id,
-      course.class_code,
-      session.id,
-      title || "New Activity",
-      description || "",
-      Number(points) || 100,
-      dueDate || null,
-      dueTime || "11:59 PM",
-      dueAt || null,
-      now,
-      now,
-      now
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        actId,
+        course.id,
+        course.class_code,
+        session.id,
+        title || "New Activity",
+        description || "",
+        Number(points) || 100,
+        dueDate || null,
+        dueTime || "11:59 PM",
+        dueAt || null,
+        now,
+        now,
+        now,
+      ]
     );
 
-    const created = db.prepare("SELECT * FROM assignments WHERE id = ?").get(actId) as AssignmentRow;
+    const created = (await db.get<AssignmentRow>("SELECT * FROM assignments WHERE id = ?", [actId]))!;
     return NextResponse.json({
       success: true,
-      assignment: hydrateAssignment(db, created, session.id, session.role),
+      assignment: await hydrateAssignment(db, created, session.id, session.role),
     });
   } catch {
     return NextResponse.json({ success: false, error: "Failed to process assignment." }, { status: 500 });
@@ -361,17 +359,17 @@ export async function PATCH(request: Request) {
     }
 
     const body = await request.json();
-    const db = getDb();
+    const db = await getDb();
 
-    // Teacher manual grading of a student's submission
     if (body.action === "grade") {
       const { assignmentId, studentId, score, feedback } = body;
       if (!assignmentId || !studentId) {
         return NextResponse.json({ success: false, error: "assignmentId and studentId are required." }, { status: 400 });
       }
-      const assignment = db
-        .prepare("SELECT * FROM assignments WHERE id = ? AND teacher_id = ?")
-        .get(assignmentId, session.id) as AssignmentRow | undefined;
+      const assignment = await db.get<AssignmentRow>(
+        "SELECT * FROM assignments WHERE id = ? AND teacher_id = ?",
+        [assignmentId, session.id]
+      );
       if (!assignment) {
         return NextResponse.json({ success: false, error: "Activity not found." }, { status: 404 });
       }
@@ -386,18 +384,19 @@ export async function PATCH(request: Request) {
 
       const now = new Date().toISOString();
       const gradeId = generateId("grd");
-      db.prepare(
+      await db.run(
         `INSERT INTO assignment_grades (id, assignment_id, student_id, score, feedback, graded_at)
          VALUES (?, ?, ?, ?, ?, ?)
          ON CONFLICT(assignment_id, student_id) DO UPDATE SET
            score = excluded.score,
            feedback = excluded.feedback,
-           graded_at = excluded.graded_at`
-      ).run(gradeId, assignmentId, studentId, numericScore, typeof feedback === "string" ? feedback.trim() : "", now);
+           graded_at = excluded.graded_at`,
+        [gradeId, assignmentId, studentId, numericScore, typeof feedback === "string" ? feedback.trim() : "", now]
+      );
 
       return NextResponse.json({
         success: true,
-        assignment: hydrateAssignment(db, assignment, session.id, session.role),
+        assignment: await hydrateAssignment(db, assignment, session.id, session.role),
       });
     }
 
@@ -406,9 +405,10 @@ export async function PATCH(request: Request) {
       return NextResponse.json({ success: false, error: "Activity ID is required." }, { status: 400 });
     }
 
-    const current = db
-      .prepare("SELECT * FROM assignments WHERE id = ? AND teacher_id = ?")
-      .get(id, session.id) as AssignmentRow | undefined;
+    const current = await db.get<AssignmentRow>(
+      "SELECT * FROM assignments WHERE id = ? AND teacher_id = ?",
+      [id, session.id]
+    );
 
     if (!current) {
       return NextResponse.json({ success: false, error: "Activity not found." }, { status: 404 });
@@ -422,14 +422,15 @@ export async function PATCH(request: Request) {
     const nextDueAt = dueAt !== undefined ? dueAt : current.due_at;
     const now = new Date().toISOString();
 
-    db.prepare(
-      "UPDATE assignments SET title = ?, description = ?, points = ?, due_date = ?, due_time = ?, due_at = ?, updated_at = ? WHERE id = ? AND teacher_id = ?"
-    ).run(nextTitle, nextDesc, nextPoints, nextDue, nextDueTime, nextDueAt, now, id, session.id);
+    await db.run(
+      "UPDATE assignments SET title = ?, description = ?, points = ?, due_date = ?, due_time = ?, due_at = ?, updated_at = ? WHERE id = ? AND teacher_id = ?",
+      [nextTitle, nextDesc, nextPoints, nextDue, nextDueTime, nextDueAt, now, id, session.id]
+    );
 
-    const updated = db.prepare("SELECT * FROM assignments WHERE id = ?").get(id) as AssignmentRow;
+    const updated = (await db.get<AssignmentRow>("SELECT * FROM assignments WHERE id = ?", [id]))!;
     return NextResponse.json({
       success: true,
-      assignment: hydrateAssignment(db, updated, session.id, session.role),
+      assignment: await hydrateAssignment(db, updated, session.id, session.role),
     });
   } catch {
     return NextResponse.json({ success: false, error: "Failed to update activity." }, { status: 500 });
@@ -447,12 +448,13 @@ export async function DELETE(request: Request) {
     const fileId = searchParams.get("fileId")?.trim();
     const assignmentId = searchParams.get("assignmentId")?.trim();
     const id = searchParams.get("id")?.trim();
-    const db = getDb();
+    const db = await getDb();
 
     if (fileId && assignmentId) {
-      const assignment = db.prepare("SELECT due_at, due_date, due_time FROM assignments WHERE id = ?").get(assignmentId) as
-        | { due_at: string | null; due_date: string | null; due_time: string | null }
-        | undefined;
+      const assignment = await db.get<{ due_at: string | null; due_date: string | null; due_time: string | null }>(
+        "SELECT due_at, due_date, due_time FROM assignments WHERE id = ?",
+        [assignmentId]
+      );
       if (assignment && isPastDeadline(assignment.due_at, assignment.due_date, assignment.due_time)) {
         return NextResponse.json(
           { success: false, error: "Cannot modify submissions after the deadline." },
@@ -460,9 +462,10 @@ export async function DELETE(request: Request) {
         );
       }
 
-      const result = db
-        .prepare("DELETE FROM submissions WHERE id = ? AND assignment_id = ? AND student_id = ?")
-        .run(fileId, assignmentId, session.id);
+      const result = await db.run(
+        "DELETE FROM submissions WHERE id = ? AND assignment_id = ? AND student_id = ?",
+        [fileId, assignmentId, session.id]
+      );
       if (result.changes === 0) {
         return NextResponse.json({ success: false, error: "Submission not found." }, { status: 404 });
       }
@@ -476,7 +479,7 @@ export async function DELETE(request: Request) {
       return NextResponse.json({ success: false, error: "Only teachers can delete activities." }, { status: 403 });
     }
 
-    const result = db.prepare("DELETE FROM assignments WHERE id = ? AND teacher_id = ?").run(id, session.id);
+    const result = await db.run("DELETE FROM assignments WHERE id = ? AND teacher_id = ?", [id, session.id]);
     if (result.changes === 0) {
       return NextResponse.json({ success: false, error: "Activity not found." }, { status: 404 });
     }

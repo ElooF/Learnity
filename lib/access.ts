@@ -6,26 +6,29 @@ export interface CourseAccessInfo {
   class_code: string;
 }
 
-export function getCourseByCode(classCode: string): CourseAccessInfo | undefined {
-  const db = getDb();
-  return db
-    .prepare("SELECT id, teacher_id, class_code FROM courses WHERE class_code = ?")
-    .get(classCode.trim().toUpperCase()) as CourseAccessInfo | undefined;
+export async function getCourseByCode(classCode: string): Promise<CourseAccessInfo | undefined> {
+  const db = await getDb();
+  return db.get<CourseAccessInfo>(
+    "SELECT id, teacher_id, class_code FROM courses WHERE class_code = ?",
+    [classCode.trim().toUpperCase()]
+  );
 }
 
-export function isStudentEnrolled(studentId: string, courseId: string): boolean {
-  const db = getDb();
-  const enrolled = db
-    .prepare("SELECT id FROM enrollments WHERE course_id = ? AND student_id = ?")
-    .get(courseId, studentId);
+export async function isStudentEnrolled(studentId: string, courseId: string): Promise<boolean> {
+  const db = await getDb();
+  const enrolled = await db.get(
+    "SELECT id FROM enrollments WHERE course_id = ? AND student_id = ?",
+    [courseId, studentId]
+  );
   return Boolean(enrolled);
 }
 
-export function canAccessCourse(userId: string, courseId: string): boolean {
-  const db = getDb();
-  const course = db.prepare("SELECT teacher_id FROM courses WHERE id = ?").get(courseId) as
-    | { teacher_id: string }
-    | undefined;
+export async function canAccessCourse(userId: string, courseId: string): Promise<boolean> {
+  const db = await getDb();
+  const course = await db.get<{ teacher_id: string }>(
+    "SELECT teacher_id FROM courses WHERE id = ?",
+    [courseId]
+  );
   if (!course) return false;
   if (course.teacher_id === userId) return true;
   return isStudentEnrolled(userId, courseId);
@@ -36,23 +39,26 @@ export function canAccessCourse(userId: string, courseId: string): boolean {
  * - `${CLASS_CODE}-gc`: accessible by the course teacher or any enrolled student.
  * - `${CLASS_CODE}-dm-${studentId}`: accessible ONLY by the course teacher or that specific enrolled student.
  */
-export function canAccessThread(userId: string, threadId: string): { allowed: boolean; classCode: string } {
+export async function canAccessThread(
+  userId: string,
+  threadId: string
+): Promise<{ allowed: boolean; classCode: string }> {
   const gcMatch = threadId.match(/^([A-Z0-9]+)-gc$/i);
   if (gcMatch) {
     const classCode = gcMatch[1].toUpperCase();
-    const course = getCourseByCode(classCode);
+    const course = await getCourseByCode(classCode);
     if (!course) return { allowed: false, classCode };
-    return { allowed: canAccessCourse(userId, course.id), classCode };
+    return { allowed: await canAccessCourse(userId, course.id), classCode };
   }
 
   const dmMatch = threadId.match(/^([A-Z0-9]+)-dm-(.+)$/i);
   if (dmMatch) {
     const classCode = dmMatch[1].toUpperCase();
     const targetStudentId = dmMatch[2];
-    const course = getCourseByCode(classCode);
+    const course = await getCourseByCode(classCode);
     if (!course) return { allowed: false, classCode };
 
-    const targetEnrolled = isStudentEnrolled(targetStudentId, course.id);
+    const targetEnrolled = await isStudentEnrolled(targetStudentId, course.id);
     if (!targetEnrolled) return { allowed: false, classCode };
 
     const isParticipant = userId === course.teacher_id || userId === targetStudentId;

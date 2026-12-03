@@ -51,10 +51,11 @@ export async function POST(request: Request) {
       );
     }
 
-    const db = getDb();
-    const row = db
-      .prepare("SELECT id, full_name, email, password_hash, role, bio, avatar_url, created_at FROM users WHERE LOWER(email) = ?")
-      .get(cleanEmail) as UserRow | undefined;
+    const db = await getDb();
+    const row = await db.get<UserRow>(
+      "SELECT id, full_name, email, password_hash, role, bio, avatar_url, created_at FROM users WHERE LOWER(email) = ?",
+      [cleanEmail]
+    );
 
     if (!row || !verifyPassword(password, row.password_hash)) {
       return NextResponse.json(

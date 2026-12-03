@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { getDb } from "@/lib/database";
+import { getDb, DbClient } from "@/lib/database";
 import { getSession } from "@/lib/session";
 import { canAccessCourse } from "@/lib/access";
 
@@ -36,12 +36,12 @@ interface EnrolledStudentRow {
   avatar_url: string;
 }
 
-function buildCourseThreads(
-  db: ReturnType<typeof getDb>,
+async function buildCourseThreads(
+  db: DbClient,
   course: CourseTeacherRow,
   role: "Teacher" | "Student",
   userId: string
-): ThreadSummary[] {
+): Promise<ThreadSummary[]> {
   const threads: ThreadSummary[] = [
     {
       id: `${course.class_code}-gc`,
@@ -68,15 +68,14 @@ function buildCourseThreads(
       avatar: course.teacher_avatar || "",
     });
   } else {
-    const students = db
-      .prepare(
-        `SELECT u.id, u.full_name, u.email, u.avatar_url
-         FROM enrollments e
-         JOIN users u ON u.id = e.student_id
-         WHERE e.course_id = ?
-         ORDER BY u.full_name ASC`
-      )
-      .all(course.id) as EnrolledStudentRow[];
+    const students = await db.all<EnrolledStudentRow>(
+      `SELECT u.id, u.full_name, u.email, u.avatar_url
+       FROM enrollments e
+       JOIN users u ON u.id = e.student_id
+       WHERE e.course_id = ?
+       ORDER BY u.full_name ASC`,
+      [course.id]
+    );
 
     for (const s of students) {
       threads.push({
@@ -104,52 +103,50 @@ export async function GET(request: Request) {
 
   const { searchParams } = new URL(request.url);
   const classCode = searchParams.get("classCode")?.trim().toUpperCase();
-  const db = getDb();
+  const db = await getDb();
 
   if (classCode) {
-    const course = db
-      .prepare(
-        `SELECT c.id, c.title, c.class_code, c.letter_badge, c.banner_url, c.banner_color, c.teacher_id, u.full_name AS teacher_name, u.avatar_url AS teacher_avatar
-         FROM courses c
-         JOIN users u ON u.id = c.teacher_id
-         WHERE c.class_code = ?`
-      )
-      .get(classCode) as CourseTeacherRow | undefined;
+    const course = await db.get<CourseTeacherRow>(
+      `SELECT c.id, c.title, c.class_code, c.letter_badge, c.banner_url, c.banner_color, c.teacher_id, u.full_name AS teacher_name, u.avatar_url AS teacher_avatar
+       FROM courses c
+       JOIN users u ON u.id = c.teacher_id
+       WHERE c.class_code = ?`,
+      [classCode]
+    );
 
     if (!course) {
       return NextResponse.json({ success: false, error: "Class not found." }, { status: 404 });
     }
 
-    if (!canAccessCourse(session.id, course.id)) {
+    if (!(await canAccessCourse(session.id, course.id))) {
       return NextResponse.json({ success: false, error: "Access denied to this class." }, { status: 403 });
     }
 
-    const threads = buildCourseThreads(db, course, session.role, session.id);
+    const threads = await buildCourseThreads(db, course, session.role, session.id);
     return NextResponse.json({ success: true, threads });
   }
 
   const courses =
     session.role === "Teacher"
-      ? (db
-          .prepare(
-            `SELECT c.id, c.title, c.class_code, c.letter_badge, c.banner_url, c.banner_color, c.teacher_id, u.full_name AS teacher_name, u.avatar_url AS teacher_avatar
-             FROM courses c
-             JOIN users u ON u.id = c.teacher_id
-             WHERE c.teacher_id = ?
-             ORDER BY c.created_at DESC`
-          )
-          .all(session.id) as CourseTeacherRow[])
-      : (db
-          .prepare(
-            `SELECT c.id, c.title, c.class_code, c.letter_badge, c.banner_url, c.banner_color, c.teacher_id, u.full_name AS teacher_name, u.avatar_url AS teacher_avatar
-             FROM enrollments e
-             JOIN courses c ON c.id = e.course_id
-             JOIN users u ON u.id = c.teacher_id
-             WHERE e.student_id = ?
-             ORDER BY e.enrolled_at DESC`
-          )
-          .all(session.id) as CourseTeacherRow[]);
+      ? await db.all<CourseTeacherRow>(
+          `SELECT c.id, c.title, c.class_code, c.letter_badge, c.banner_url, c.banner_color, c.teacher_id, u.full_name AS teacher_name, u.avatar_url AS teacher_avatar
+           FROM courses c
+           JOIN users u ON u.id = c.teacher_id
+           WHERE c.teacher_id = ?
+           ORDER BY c.created_at DESC`,
+          [session.id]
+        )
+      : await db.all<CourseTeacherRow>(
+          `SELECT c.id, c.title, c.class_code, c.letter_badge, c.banner_url, c.banner_color, c.teacher_id, u.full_name AS teacher_name, u.avatar_url AS teacher_avatar
+           FROM enrollments e
+           JOIN courses c ON c.id = e.course_id
+           JOIN users u ON u.id = c.teacher_id
+           WHERE e.student_id = ?
+           ORDER BY e.enrolled_at DESC`,
+          [session.id]
+        );
 
-  const threads = courses.flatMap((c) => buildCourseThreads(db, c, session.role, session.id));
+  const threadGroups = await Promise.all(courses.map((c) => buildCourseThreads(db, c, session.role, session.id)));
+  const threads = threadGroups.flat();
   return NextResponse.json({ success: true, threads });
 }

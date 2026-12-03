@@ -1,10 +1,10 @@
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
-  /* config options here */
   experimental: {
     agentFeedback: true,
   },
+  serverExternalPackages: ["@libsql/client", "libsql"],
   cacheComponents: true,
   partialPrefetching: true,
   turbopack: {

@@ -4,8 +4,17 @@ import { hashPassword, generateId } from "@/lib/auth";
 import { setSessionCookie } from "@/lib/session";
 
 export async function POST(request: Request) {
+  let body: { fullName?: unknown; email?: unknown; password?: unknown; role?: unknown };
   try {
-    const body = await request.json();
+    body = await request.json();
+  } catch {
+    return NextResponse.json(
+      { success: false, error: "Malformed request payload." },
+      { status: 400 }
+    );
+  }
+
+  try {
     const { fullName, email, password, role } = body;
 
     if (!fullName || typeof fullName !== "string" || fullName.trim().length < 2) {
@@ -38,8 +47,8 @@ export async function POST(request: Request) {
       );
     }
 
-    const db = getDb();
-    const existing = db.prepare("SELECT id FROM users WHERE LOWER(email) = ?").get(cleanEmail);
+    const db = await getDb();
+    const existing = await db.get("SELECT id FROM users WHERE LOWER(email) = ?", [cleanEmail]);
     if (existing) {
       return NextResponse.json(
         { success: false, error: "An account with this email already exists." },
@@ -52,16 +61,19 @@ export async function POST(request: Request) {
     const userId = generateId(assignedRole === "Teacher" ? "tch" : "std");
     const passwordHash = hashPassword(password);
 
-    db.prepare(
-      `INSERT INTO users (id, full_name, email, password_hash, role, bio, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, '', ?, ?)`
-    ).run(userId, fullName.trim(), cleanEmail, passwordHash, assignedRole, now, now);
+    await db.run(
+      `INSERT INTO users (id, full_name, email, password_hash, role, bio, avatar_url, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, '', '', ?, ?)`,
+      [userId, fullName.trim(), cleanEmail, passwordHash, assignedRole, now, now]
+    );
 
     const user = {
       id: userId,
       name: fullName.trim(),
       email: cleanEmail,
       role: assignedRole,
+      bio: "",
+      avatarUrl: "",
       createdAt: now,
     };
 
@@ -73,10 +85,11 @@ export async function POST(request: Request) {
 
     setSessionCookie(response, user);
     return response;
-  } catch {
+  } catch (err) {
+    console.error("Register error:", err);
     return NextResponse.json(
-      { success: false, error: "Malformed request payload." },
-      { status: 400 }
+      { success: false, error: "Internal server error during registration." },
+      { status: 500 }
     );
   }
 }

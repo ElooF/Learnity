@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { getDb } from "@/lib/database";
+import { getDb, DbClient } from "@/lib/database";
 import { generateId } from "@/lib/auth";
 import { getSession } from "@/lib/session";
 import { ClassRoom, StudentMember } from "@/lib/db";
@@ -27,16 +27,15 @@ interface EnrolledStudentRow {
   enrolled_at: string;
 }
 
-function hydrateCourse(db: ReturnType<typeof getDb>, row: CourseRow): ClassRoom {
-  const students = db
-    .prepare(
-      `SELECT u.id, u.full_name, u.email, u.avatar_url, e.enrolled_at
-       FROM enrollments e
-       JOIN users u ON u.id = e.student_id
-       WHERE e.course_id = ?
-       ORDER BY e.enrolled_at ASC`
-    )
-    .all(row.id) as EnrolledStudentRow[];
+async function hydrateCourse(db: DbClient, row: CourseRow): Promise<ClassRoom> {
+  const students = await db.all<EnrolledStudentRow>(
+    `SELECT u.id, u.full_name, u.email, u.avatar_url, e.enrolled_at
+     FROM enrollments e
+     JOIN users u ON u.id = e.student_id
+     WHERE e.course_id = ?
+     ORDER BY e.enrolled_at ASC`,
+    [row.id]
+  );
 
   const mappedStudents: StudentMember[] = students.map((s) => ({
     id: s.id,
@@ -67,54 +66,49 @@ export async function GET(request: Request) {
   const session = await getSession();
   const { searchParams } = new URL(request.url);
   const code = searchParams.get("code")?.trim().toUpperCase();
-  const db = getDb();
+  const db = await getDb();
 
   if (code) {
-    const row = db
-      .prepare(
-        `SELECT c.*, u.full_name AS teacher_name
-         FROM courses c
-         JOIN users u ON u.id = c.teacher_id
-         WHERE c.class_code = ?`
-      )
-      .get(code) as CourseRow | undefined;
+    const row = await db.get<CourseRow>(
+      `SELECT c.*, u.full_name AS teacher_name
+       FROM courses c
+       JOIN users u ON u.id = c.teacher_id
+       WHERE c.class_code = ?`,
+      [code]
+    );
 
     if (!row) {
       return NextResponse.json({ success: false, error: "Class not found." }, { status: 404 });
     }
 
-    return NextResponse.json({ success: true, classItem: hydrateCourse(db, row) });
+    return NextResponse.json({ success: true, classItem: await hydrateCourse(db, row) });
   }
 
   if (!session) {
     return NextResponse.json({ success: true, classes: [] });
   }
 
-  let rows: CourseRow[] = [];
-  if (session.role === "Teacher") {
-    rows = db
-      .prepare(
-        `SELECT c.*, u.full_name AS teacher_name
-         FROM courses c
-         JOIN users u ON u.id = c.teacher_id
-         WHERE c.teacher_id = ?
-         ORDER BY c.created_at DESC`
-      )
-      .all(session.id) as CourseRow[];
-  } else {
-    rows = db
-      .prepare(
-        `SELECT c.*, u.full_name AS teacher_name
-         FROM courses c
-         JOIN users u ON u.id = c.teacher_id
-         JOIN enrollments e ON e.course_id = c.id
-         WHERE e.student_id = ?
-         ORDER BY e.enrolled_at DESC`
-      )
-      .all(session.id) as CourseRow[];
-  }
+  const rows =
+    session.role === "Teacher"
+      ? await db.all<CourseRow>(
+          `SELECT c.*, u.full_name AS teacher_name
+           FROM courses c
+           JOIN users u ON u.id = c.teacher_id
+           WHERE c.teacher_id = ?
+           ORDER BY c.created_at DESC`,
+          [session.id]
+        )
+      : await db.all<CourseRow>(
+          `SELECT c.*, u.full_name AS teacher_name
+           FROM courses c
+           JOIN users u ON u.id = c.teacher_id
+           JOIN enrollments e ON e.course_id = c.id
+           WHERE e.student_id = ?
+           ORDER BY e.enrolled_at DESC`,
+          [session.id]
+        );
 
-  const classes = rows.map((r) => hydrateCourse(db, r));
+  const classes = await Promise.all(rows.map((r) => hydrateCourse(db, r)));
   return NextResponse.json({ success: true, classes });
 }
 
@@ -145,8 +139,8 @@ export async function POST(request: Request) {
       );
     }
 
-    const db = getDb();
-    const existing = db.prepare("SELECT id FROM courses WHERE class_code = ?").get(cleanCode);
+    const db = await getDb();
+    const existing = await db.get("SELECT id FROM courses WHERE class_code = ?", [cleanCode]);
     if (existing) {
       return NextResponse.json(
         { success: false, error: `A class with code ${cleanCode} already exists.` },
@@ -161,22 +155,22 @@ export async function POST(request: Request) {
     const cleanSubject = (subject || name).trim();
     const letterBadge = cleanCode.charAt(0);
 
-    db.prepare(
-      `INSERT INTO courses (id, teacher_id, title, section, level, subject, class_code, letter_badge, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(courseId, session.id, name.trim(), cleanSection, cleanLevel, cleanSubject, cleanCode, letterBadge, now, now);
+    await db.run(
+      `INSERT INTO courses (id, teacher_id, title, section, level, subject, class_code, letter_badge, banner_url, banner_color, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, ?)`,
+      [courseId, session.id, name.trim(), cleanSection, cleanLevel, cleanSubject, cleanCode, letterBadge, now, now]
+    );
 
-    const rows = db
-      .prepare(
-        `SELECT c.*, u.full_name AS teacher_name
-         FROM courses c
-         JOIN users u ON u.id = c.teacher_id
-         WHERE c.teacher_id = ?
-         ORDER BY c.created_at DESC`
-      )
-      .all(session.id) as CourseRow[];
+    const rows = await db.all<CourseRow>(
+      `SELECT c.*, u.full_name AS teacher_name
+       FROM courses c
+       JOIN users u ON u.id = c.teacher_id
+       WHERE c.teacher_id = ?
+       ORDER BY c.created_at DESC`,
+      [session.id]
+    );
 
-    const classes = rows.map((r) => hydrateCourse(db, r));
+    const classes = await Promise.all(rows.map((r) => hydrateCourse(db, r)));
     const classItem = classes.find((c) => c.id === courseId)!;
 
     return NextResponse.json({
@@ -207,10 +201,11 @@ export async function PATCH(request: Request) {
       return NextResponse.json({ success: false, error: "Class ID is required." }, { status: 400 });
     }
 
-    const db = getDb();
-    const current = db.prepare("SELECT * FROM courses WHERE id = ? AND teacher_id = ?").get(id, session.id) as
-      | (CourseRow & { updated_at: string })
-      | undefined;
+    const db = await getDb();
+    const current = await db.get<CourseRow & { updated_at: string }>(
+      "SELECT * FROM courses WHERE id = ? AND teacher_id = ?",
+      [id, session.id]
+    );
 
     if (!current) {
       return NextResponse.json({ success: false, error: "Class not found or access denied." }, { status: 404 });
@@ -226,7 +221,7 @@ export async function PATCH(request: Request) {
         );
       }
       if (cleaned !== current.class_code) {
-        const conflict = db.prepare("SELECT id FROM courses WHERE class_code = ? AND id != ?").get(cleaned, id);
+        const conflict = await db.get("SELECT id FROM courses WHERE class_code = ? AND id != ?", [cleaned, id]);
         if (conflict) {
           return NextResponse.json({ success: false, error: `Class code ${cleaned} is already taken.` }, { status: 409 });
         }
@@ -242,21 +237,21 @@ export async function PATCH(request: Request) {
     const nextBannerColor = typeof bannerColor === "string" ? bannerColor.trim() : (current.banner_color || "");
     const now = new Date().toISOString();
 
-    db.prepare(
+    await db.run(
       `UPDATE courses SET title = ?, section = ?, level = ?, subject = ?, class_code = ?, letter_badge = ?, banner_url = ?, banner_color = ?, updated_at = ?
-       WHERE id = ? AND teacher_id = ?`
-    ).run(nextTitle, nextSection, nextLevel, nextSubject, nextCode, nextCode.charAt(0), nextBannerUrl, nextBannerColor, now, id, session.id);
+       WHERE id = ? AND teacher_id = ?`,
+      [nextTitle, nextSection, nextLevel, nextSubject, nextCode, nextCode.charAt(0), nextBannerUrl, nextBannerColor, now, id, session.id]
+    );
 
-    const updatedRow = db
-      .prepare(
-        `SELECT c.*, u.full_name AS teacher_name
-         FROM courses c
-         JOIN users u ON u.id = c.teacher_id
-         WHERE c.id = ?`
-      )
-      .get(id) as CourseRow;
+    const updatedRow = (await db.get<CourseRow>(
+      `SELECT c.*, u.full_name AS teacher_name
+       FROM courses c
+       JOIN users u ON u.id = c.teacher_id
+       WHERE c.id = ?`,
+      [id]
+    ))!;
 
-    return NextResponse.json({ success: true, classItem: hydrateCourse(db, updatedRow) });
+    return NextResponse.json({ success: true, classItem: await hydrateCourse(db, updatedRow) });
   } catch {
     return NextResponse.json({ success: false, error: "Failed to update class." }, { status: 500 });
   }
@@ -280,10 +275,10 @@ export async function DELETE(request: Request) {
       return NextResponse.json({ success: false, error: "Class id or code is required." }, { status: 400 });
     }
 
-    const db = getDb();
+    const db = await getDb();
     const result = id
-      ? db.prepare("DELETE FROM courses WHERE id = ? AND teacher_id = ?").run(id, session.id)
-      : db.prepare("DELETE FROM courses WHERE class_code = ? AND teacher_id = ?").run(code, session.id);
+      ? await db.run("DELETE FROM courses WHERE id = ? AND teacher_id = ?", [id, session.id])
+      : await db.run("DELETE FROM courses WHERE class_code = ? AND teacher_id = ?", [code ?? "", session.id]);
 
     if (result.changes === 0) {
       return NextResponse.json({ success: false, error: "Class not found or access denied." }, { status: 404 });

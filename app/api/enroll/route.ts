@@ -31,16 +31,15 @@ export async function GET() {
     return NextResponse.json({ success: true, classes: [] });
   }
 
-  const db = getDb();
-  const rows = db
-    .prepare(
-      `SELECT c.id, c.class_code, c.title, c.section, c.letter_badge, c.banner_url, c.banner_color, e.enrolled_at
-       FROM enrollments e
-       JOIN courses c ON c.id = e.course_id
-       WHERE e.student_id = ?
-       ORDER BY e.enrolled_at DESC`
-    )
-    .all(session.id) as EnrolledCourseRow[];
+  const db = await getDb();
+  const rows = await db.all<EnrolledCourseRow>(
+    `SELECT c.id, c.class_code, c.title, c.section, c.letter_badge, c.banner_url, c.banner_color, e.enrolled_at
+     FROM enrollments e
+     JOIN courses c ON c.id = e.course_id
+     WHERE e.student_id = ?
+     ORDER BY e.enrolled_at DESC`,
+    [session.id]
+  );
 
   const classes: EnrolledClass[] = rows.map((r) => ({
     id: r.id,
@@ -71,11 +70,12 @@ export async function POST(request: Request) {
     }
 
     const trimmedCode = rawCode.trim().toUpperCase();
-    const db = getDb();
+    const db = await getDb();
 
-    const targetClass = db
-      .prepare("SELECT id, class_code, title, section, letter_badge, banner_url, banner_color FROM courses WHERE class_code = ?")
-      .get(trimmedCode) as Omit<EnrolledCourseRow, "enrolled_at"> | undefined;
+    const targetClass = await db.get<Omit<EnrolledCourseRow, "enrolled_at">>(
+      "SELECT id, class_code, title, section, letter_badge, banner_url, banner_color FROM courses WHERE class_code = ?",
+      [trimmedCode]
+    );
 
     if (!targetClass) {
       return NextResponse.json(
@@ -84,9 +84,10 @@ export async function POST(request: Request) {
       );
     }
 
-    const existing = db
-      .prepare("SELECT id FROM enrollments WHERE course_id = ? AND student_id = ?")
-      .get(targetClass.id, session.id);
+    const existing = await db.get(
+      "SELECT id FROM enrollments WHERE course_id = ? AND student_id = ?",
+      [targetClass.id, session.id]
+    );
 
     if (existing) {
       return NextResponse.json(
@@ -96,9 +97,10 @@ export async function POST(request: Request) {
     }
 
     const now = new Date().toISOString();
-    db.prepare(
-      "INSERT INTO enrollments (id, course_id, student_id, enrolled_at) VALUES (?, ?, ?, ?)"
-    ).run(generateId("enr"), targetClass.id, session.id, now);
+    await db.run(
+      "INSERT INTO enrollments (id, course_id, student_id, enrolled_at) VALUES (?, ?, ?, ?)",
+      [generateId("enr"), targetClass.id, session.id, now]
+    );
 
     const enrolledClass: EnrolledClass = {
       id: targetClass.id,
@@ -113,7 +115,7 @@ export async function POST(request: Request) {
 
     return NextResponse.json({
       success: true,
-      message: `Successfully enrolled in ${trimmedCode}!`,
+      message: `Successfully enrolled in ${targetClass.title}!`,
       enrolledClass,
     });
   } catch {
@@ -136,29 +138,30 @@ export async function DELETE(request: Request) {
       return NextResponse.json({ success: false, error: "Class code is required." }, { status: 400 });
     }
 
-    const db = getDb();
+    const db = await getDb();
 
-    // Teacher removing a specific enrolled student from their class
     if (studentIdParam) {
       if (session.role !== "Teacher") {
         return NextResponse.json({ success: false, error: "Only teachers can remove students." }, { status: 403 });
       }
-      const course = db
-        .prepare("SELECT id FROM courses WHERE class_code = ? AND teacher_id = ?")
-        .get(code, session.id) as { id: string } | undefined;
+      const course = await db.get<{ id: string }>(
+        "SELECT id FROM courses WHERE class_code = ? AND teacher_id = ?",
+        [code, session.id]
+      );
       if (!course) {
         return NextResponse.json({ success: false, error: "Class not found or access denied." }, { status: 404 });
       }
 
-      db.prepare("DELETE FROM enrollments WHERE course_id = ? AND student_id = ?").run(course.id, studentIdParam);
+      await db.run("DELETE FROM enrollments WHERE course_id = ? AND student_id = ?", [course.id, studentIdParam]);
       return NextResponse.json({ success: true, message: `Student removed from ${code}.` });
     }
 
-    db.prepare(
+    await db.run(
       `DELETE FROM enrollments
        WHERE student_id = ?
-         AND course_id IN (SELECT id FROM courses WHERE class_code = ?)`
-    ).run(session.id, code);
+         AND course_id IN (SELECT id FROM courses WHERE class_code = ?)`,
+      [session.id, code]
+    );
 
     return NextResponse.json({ success: true, message: `Unenrolled from ${code}.` });
   } catch {

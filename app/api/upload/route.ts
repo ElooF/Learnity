@@ -6,7 +6,8 @@ import { generateId } from "@/lib/auth";
 import { getSession } from "@/lib/session";
 import { getCourseByCode, canAccessCourse } from "@/lib/access";
 
-const MAX_FILE_SIZE_BYTES = 25 * 1024 * 1024; // 25 MB
+// Vercel serverless functions reject request payloads over 4.5 MB; allow larger locally
+const MAX_FILE_SIZE_BYTES = process.env.VERCEL === "1" ? 4 * 1024 * 1024 : 25 * 1024 * 1024;
 
 export async function POST(request: Request) {
   try {
@@ -26,16 +27,17 @@ export async function POST(request: Request) {
     }
 
     if (file.size > MAX_FILE_SIZE_BYTES) {
-      return NextResponse.json({ success: false, error: "File exceeds 25 MB limit." }, { status: 400 });
+      const mbLimit = Math.round(MAX_FILE_SIZE_BYTES / (1024 * 1024));
+      return NextResponse.json({ success: false, error: `File exceeds ${mbLimit} MB limit.` }, { status: 400 });
     }
 
     let courseId: string | null = null;
     if (classCode) {
-      const course = getCourseByCode(classCode);
+      const course = await getCourseByCode(classCode);
       if (!course) {
         return NextResponse.json({ success: false, error: "Class not found." }, { status: 404 });
       }
-      if (!canAccessCourse(session.id, course.id)) {
+      if (!(await canAccessCourse(session.id, course.id))) {
         return NextResponse.json({ success: false, error: "Access denied to this class." }, { status: 403 });
       }
       courseId = course.id;
@@ -44,14 +46,16 @@ export async function POST(request: Request) {
     const bytes = await file.arrayBuffer();
     const buffer = Buffer.from(bytes);
 
-    const uploadDir = path.join(process.cwd(), "data", "uploads");
-    await mkdir(uploadDir, { recursive: true });
-
     const cleanName = file.name.replace(/[^a-zA-Z0-9._-]/g, "_");
     const uniqueFileName = `${Date.now()}_${cleanName}`;
-    const storedPath = path.join(uploadDir, uniqueFileName);
 
-    await writeFile(storedPath, buffer);
+    // Persist on local disk only in non-Vercel local environments; always persist BLOB in DB for Vercel compatibility
+    const isRemoteOrVercel = Boolean(process.env.VERCEL === "1" || process.env.TURSO_DATABASE_URL || process.env.LIBSQL_URL);
+    if (!isRemoteOrVercel) {
+      const uploadDir = path.join(process.cwd(), "data", "uploads");
+      await mkdir(uploadDir, { recursive: true });
+      await writeFile(path.join(uploadDir, uniqueFileName), buffer);
+    }
 
     const fileId = generateId("file");
     const now = new Date().toISOString();
@@ -64,11 +68,12 @@ export async function POST(request: Request) {
         ? "__banner__"
         : title || file.name;
 
-    const db = getDb();
-    db.prepare(
-      `INSERT INTO materials (id, course_id, uploaded_by, original_name, stored_path, mime_type, file_size, title, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(fileId, courseId, session.id, file.name, uniqueFileName, mimeType, file.size, storedTitle, now);
+    const db = await getDb();
+    await db.run(
+      `INSERT INTO materials (id, course_id, uploaded_by, original_name, stored_path, mime_type, file_size, title, file_data, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [fileId, courseId, session.id, file.name, uniqueFileName, mimeType, file.size, storedTitle, new Uint8Array(buffer), now]
+    );
 
     return NextResponse.json({
       success: true,

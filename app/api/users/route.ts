@@ -20,10 +20,11 @@ export async function GET() {
     return NextResponse.json({ success: false, error: "Unauthorized." }, { status: 401 });
   }
 
-  const db = getDb();
-  const user = db
-    .prepare("SELECT id, full_name, email, role, bio, avatar_url, created_at, updated_at FROM users WHERE id = ?")
-    .get(session.id) as UserProfileRow | undefined;
+  const db = await getDb();
+  const user = await db.get<UserProfileRow>(
+    "SELECT id, full_name, email, role, bio, avatar_url, created_at, updated_at FROM users WHERE id = ?",
+    [session.id]
+  );
 
   if (!user) {
     return NextResponse.json({ success: false, error: "User not found." }, { status: 404 });
@@ -54,10 +55,11 @@ export async function PATCH(request: Request) {
     const body = await request.json();
     const { fullName, email, bio, avatarUrl, password } = body;
 
-    const db = getDb();
-    const current = db
-      .prepare("SELECT id, full_name, email, role, bio, avatar_url, created_at FROM users WHERE id = ?")
-      .get(session.id) as UserProfileRow | undefined;
+    const db = await getDb();
+    const current = await db.get<UserProfileRow>(
+      "SELECT id, full_name, email, role, bio, avatar_url, created_at FROM users WHERE id = ?",
+      [session.id]
+    );
 
     if (!current) {
       return NextResponse.json({ success: false, error: "User not found." }, { status: 404 });
@@ -70,7 +72,10 @@ export async function PATCH(request: Request) {
     const now = new Date().toISOString();
 
     if (nextEmail !== current.email) {
-      const conflict = db.prepare("SELECT id FROM users WHERE LOWER(email) = ? AND id != ?").get(nextEmail, session.id);
+      const conflict = await db.get("SELECT id FROM users WHERE LOWER(email) = ? AND id != ?", [
+        nextEmail,
+        session.id,
+      ]);
       if (conflict) {
         return NextResponse.json({ success: false, error: "Email is already in use." }, { status: 409 });
       }
@@ -80,13 +85,15 @@ export async function PATCH(request: Request) {
       if (password.length < 6) {
         return NextResponse.json({ success: false, error: "Password must be at least 6 characters." }, { status: 400 });
       }
-      db.prepare(
-        "UPDATE users SET full_name = ?, email = ?, bio = ?, avatar_url = ?, password_hash = ?, updated_at = ? WHERE id = ?"
-      ).run(nextName, nextEmail, nextBio, nextAvatar, hashPassword(password), now, session.id);
+      await db.run(
+        "UPDATE users SET full_name = ?, email = ?, bio = ?, avatar_url = ?, password_hash = ?, updated_at = ? WHERE id = ?",
+        [nextName, nextEmail, nextBio, nextAvatar, hashPassword(password), now, session.id]
+      );
     } else {
-      db.prepare(
-        "UPDATE users SET full_name = ?, email = ?, bio = ?, avatar_url = ?, updated_at = ? WHERE id = ?"
-      ).run(nextName, nextEmail, nextBio, nextAvatar, now, session.id);
+      await db.run(
+        "UPDATE users SET full_name = ?, email = ?, bio = ?, avatar_url = ?, updated_at = ? WHERE id = ?",
+        [nextName, nextEmail, nextBio, nextAvatar, now, session.id]
+      );
     }
 
     const updatedSession = {
@@ -116,8 +123,8 @@ export async function DELETE() {
     return NextResponse.json({ success: false, error: "Unauthorized." }, { status: 401 });
   }
 
-  const db = getDb();
-  db.prepare("DELETE FROM users WHERE id = ?").run(session.id);
+  const db = await getDb();
+  await db.run("DELETE FROM users WHERE id = ?", [session.id]);
 
   const response = NextResponse.json({ success: true, message: "Account deleted." });
   response.cookies.delete("learnity_session");
